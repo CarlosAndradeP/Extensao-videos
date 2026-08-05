@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>YouTube &rarr; MP3</h1>
+    <div id="status-pill" class="pill idle">ocioso</div>
+  </header>
+
+  <section id="page-info" class="card">
+    <div id="page-type">Detectando página…</div>
+    <div id="page-title" class="muted"></div>
+  </section>
+
+  <section class="card quality">
+    <label for="quality">Qualidade</label>
+    <select id="quality">
+      <option value="128k">128 kbps (padrão)</option>
+      <option value="192k">192 kbps</option>
+      <option value="256k">256 kbps</option>
+      <option value="320k">320 kbps (upscale)</option>
+    </select>
+  </section>
+
+  <section id="single-actions" class="card hidden">
+    <button id="btn-download" class="primary">Baixar MP3</button>
+    <div id="single-progress" class="progress hidden">
+      <div class="bar"><span id="single-bar"></span></div>
+      <div id="single-status" class="muted"></div>
+    </div>
+  </section>
+
+  <section id="playlist-section" class="card hidden">
+    <div class="row">
+      <input type="checkbox" id="select-all"><label for="select-all">Selecionar tudo</label>
+      <button id="btn-invert" class="ghost">Inverter</button>
+    </div>
+    <div class="row filters">
+      <span>Duração (s):</span>
+      <input type="number" id="dur-min" placeholder="min" min="0">
+      <input type="number" id="dur-max" placeholder="max" min="0">
+      <button id="btn-filter" class="ghost">Filtrar</button>
+    </div>
+    <ul id="playlist-list"></ul>
+    <button id="btn-download-playlist" class="primary">Baixar selecionados</button>
+    <div id="playlist-progress" class="progress hidden">
+      <div class="bar"><span id="overall-bar"></span></div>
+      <div id="current-item" class="muted"></div>
+      <ul id="queue-list"></ul>
+    </div>
+  </section>
+
+  <footer>
+    <a id="open-options" href="#">Opções</a>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>
