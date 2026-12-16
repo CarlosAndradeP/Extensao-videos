@@ -62,11 +62,8 @@
           case "GET_INFO":
             sendResponse(await getInfo(videoIdFromUrl(location.href)));
             break;
-          case "RESOLVE_AUDIO":
-            sendResponse(await resolveByVid(videoIdFromUrl(location.href), msg.quality));
-            break;
-          case "RESOLVE_AUDIO_BY_ID":
-            sendResponse(await resolveByVid(msg.videoId, msg.quality, msg.excludedClients));
+          case "RESOLVE_MEDIA":
+            sendResponse(await resolveByVid(msg.videoId || videoIdFromUrl(location.href), msg.quality, msg.excludedClients, msg.format));
             break;
           case "GET_PLAYLIST":
             sendResponse(await getPlaylistMeta(playlistIdFromUrl(location.href)));
@@ -101,7 +98,7 @@
   // formatos de áudio. Estes clientes entregam URLs diretas neste bundle.
   const STREAM_CLIENTS = ["ANDROID_VR", "IOS", "ANDROID"];
 
-  async function resolveByVid(vid, quality, excludedClients = []) {
+  async function resolveByVid(vid, quality, excludedClients = [], output = "mp3") {
     if (!vid) return { ok: false, error: "missing_video_id" };
     const yt = await getInnertube();
 
@@ -111,6 +108,18 @@
     for (const client of STREAM_CLIENTS.filter((name) => !excludedClients.includes(name))) {
       try {
         info = await yt.getBasicInfo(vid, { client });
+        if (output === "mp4") {
+          const tracks = selectVideo(info.streaming_data);
+          if (tracks) {
+            return {
+              ok: true, client, videoId: vid, tracks,
+              metadata: { title: info.basic_info.title, author: info.basic_info.author },
+            };
+          }
+          lastErr = info.playability_status?.reason || "Vídeo MP4 com som indisponível";
+          info = null;
+          continue;
+        }
         if (getDownloadableAudioFormats(info).length) {
           selectedClient = client;
           break;
@@ -156,6 +165,21 @@
       },
       thumbnail: info.basic_info.thumbnail?.[0]?.url,
     };
+  }
+
+  function selectVideo(streaming) {
+    const formats = [...(streaming?.formats || []), ...(streaming?.adaptive_formats || [])]
+      .filter(f => f?.url && !f.drm_families?.length);
+    const audio = formats.filter(f => f.has_audio && !f.has_video && /^audio\/mp4/i.test(f.mime_type))
+      .sort((a, b) => formatBitrate(b) - formatBitrate(a))[0];
+    const video = formats.filter(f => f.has_video && (f.has_audio || audio) &&
+      /^video\/mp4/i.test(f.mime_type) && /avc1/i.test(f.mime_type) && f.height <= 1080)
+      .sort((a, b) => b.height - a.height || Number(!!b.has_audio) - Number(!!a.has_audio) ||
+        formatBitrate(b) - formatBitrate(a))[0];
+    if (!video) return null;
+    return (video.has_audio ? [video] : [video, audio]).map(f => ({
+      url: f.url, contentLength: Number(f.content_length) || 0,
+    }));
   }
 
   function getDownloadableAudioFormats(info) {

@@ -1,13 +1,13 @@
-# YouTube → MP3 (extensão Chrome/Edge MV3)
+# YouTube → MP3 e MP4 (extensão Chrome/Edge MV3)
 
-Extensão Manifest V3 que baixa vídeos do YouTube e os converte para MP3 inteiramente no cliente (sem backend), usando `ffmpeg.wasm` num offscreen document e `youtubei.js` no content-script para resolver o stream de áudio.
+Salva o vídeo com som em MP4 ou extrai o áudio em MP3. Todo o processamento ocorre no navegador.
 
 ## Instalação
 
 1. Abra `chrome://extensions` (ou `edge://extensions`).
 2. Ative o **Modo do desenvolvedor**.
 3. Clique em **Carregar sem compactação** e selecione a pasta `Extensao-videos`.
-4. A extensão aparecerá com o nome "YouTube → MP3".
+4. A extensão aparecerá com o nome "YouTube → MP3 e MP4".
 
 > A extensão pesa ~30 MB por conta do `@ffmpeg/core` (wasm).
 
@@ -16,13 +16,15 @@ Extensão Manifest V3 que baixa vídeos do YouTube e os converte para MP3 inteir
 ### Vídeo único
 1. Abra uma página `youtube.com/watch?v=...`.
 2. Clique no ícone da extensão.
-3. Escolha a qualidade (128/192/256/320 kbps).
-4. Clique em **Baixar MP3**. O MP3 será salvo na pasta de Downloads.
+3. Em **Formato**, escolha **Vídeo com som (MP4)** ou mantenha **Áudio (MP3)**. A qualidade em kbps só se aplica ao MP3.
+4. Clique em **Baixar vídeo MP4** ou **Baixar MP3**. O arquivo será salvo em Downloads.
+
+O modo MP4 seleciona a maior resolução H.264 compatível até 1080p entre os formatos disponíveis no cliente usado. Se o vídeo já inclui som, o arquivo é salvo diretamente. Se as faixas vêm separadas, o FFmpeg junta imagem e áudio sem recodificar. Se não houver uma combinação compatível, a extensão mostra um erro.
 
 ### Playlist
 1. Abra `youtube.com/playlist?list=...`.
 2. Marque/desmarque os vídeos, use **Selecionar tudo**, **Inverter** ou filtre por duração.
-3. **Baixar selecionados** — processa 1 vídeo por vez, com fila e estado (`queued → downloading → converting → done`/`error`).
+3. Escolha o formato e clique em **Baixar selecionados**. A fila usa o mesmo formato para todos os itens selecionados.
 
 ### Opções
 - Qualidade padrão
@@ -45,8 +47,8 @@ O YouTube **não serve áudio >160k AAC** em geral; 256k/320k só fazem upscale 
 
 1. O popup solicita o download ao service worker. A fila e o progresso ficam em chrome.storage.session.
 2. O script da aba usa youtubei.js para consultar os formatos com URL direta, sem carregar o código do player. Mantenha a aba aberta até a conclusão.
-3. O documento offscreen baixa o áudio diretamente de googlevideo.com com as permissões da extensão. Apenas o progresso volta por mensagem. Erros HTTP, transferências incompletas e 25 segundos sem receber dados acionam nova tentativa com outro cliente disponível (até três tentativas no total).
-4. O FFmpeg converte um item por vez e cria uma URL local. O service worker salva o MP3 com chrome.downloads e libera essa URL.
+3. O documento offscreen baixa as faixas diretamente de googlevideo.com com as permissões da extensão. Apenas o progresso volta por mensagem. Erros HTTP, transferências incompletas e 25 segundos sem receber dados acionam nova tentativa com outro cliente disponível (até três tentativas no total).
+4. O documento offscreen prepara um arquivo por vez e cria uma URL local. O service worker salva o arquivo com chrome.downloads e libera essa URL.
 5. Se um vídeo falhar, a playlist registra o erro e segue para o próximo item.
 
 ## Atualização e testes
@@ -92,5 +94,5 @@ node node_modules/esbuild/bin/esbuild node_modules/@ffmpeg/ffmpeg/dist/esm/worke
 ## Limitações conhecidas
 
 - Offscreen document executa **1 conversão por vez**; transferências simultâneas são isoladas e aguardam a fila do FFmpeg.
-- O áudio e o MP3 ficam em memória durante a conversão. Vídeos longos podem exceder a memória disponível.
+- As faixas e o arquivo final ficam em memória. Vídeos longos ou em alta resolução podem exceder a memória disponível.
 - Vídeos com restrição de idade provavelmente falham (exige login + cliente Web autenticado).

@@ -3,6 +3,16 @@
 let currentTab = null;
 let pageType = null;
 
+function updateFormat() {
+  const video = $("format").value === "mp4";
+  $("audio-settings").classList.toggle("hidden", video);
+  $("video-settings").classList.toggle("hidden", !video);
+  $("btn-download").textContent = video ? "Baixar vídeo MP4" : "Baixar MP3";
+  $("btn-download-playlist").textContent = video ? "Baixar selecionados em MP4" : "Baixar selecionados em MP3";
+}
+$("format").addEventListener("change", updateFormat);
+updateFormat();
+
 chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
   currentTab = tabs[0];
   const url = currentTab ? currentTab.url : "";
@@ -40,7 +50,7 @@ $("btn-download").addEventListener("click", async () => {
   $("single-progress").classList.remove("hidden");
   setPill("busy", "baixando");
   try {
-    const result = await chrome.runtime.sendMessage({ type: "DOWNLOAD_SINGLE", tabId: currentTab.id, quality });
+    const result = await chrome.runtime.sendMessage({ type: "DOWNLOAD_SINGLE", tabId: currentTab.id, quality, format: $("format").value });
     if (!result?.ok) showSingleError(result?.error || "download_start_failed");
   } catch (err) {
     showSingleError(err?.message || String(err));
@@ -97,7 +107,7 @@ $("btn-download-playlist").addEventListener("click", async () => {
   setPill("busy", "fila");
   const items = selected.map((index) => window.__playlistItems[index]).filter(Boolean);
   try {
-    const result = await chrome.runtime.sendMessage({ type: "DOWNLOAD_PLAYLIST", tabId: currentTab.id, quality, items });
+    const result = await chrome.runtime.sendMessage({ type: "DOWNLOAD_PLAYLIST", tabId: currentTab.id, quality, items, format: $("format").value });
     if (!result?.ok) showPlaylistError(result?.error || "playlist_start_failed");
   } catch (err) {
     showPlaylistError(err?.message || String(err));
@@ -166,9 +176,10 @@ function createMediaRow(item, { checkboxIndex = null, state = null } = {}) {
 
   if (state !== null) {
     const badge = document.createElement("span");
-    const safeState = ["queued", "downloading", "converting", "done", "error"].includes(state) ? state : "error";
+    const safeState = ["queued", "downloading", "converting", "saving", "done", "error"].includes(state) ? state : "error";
     badge.className = `state ${safeState}`;
-    badge.textContent = safeState;
+    badge.textContent = { queued: "fila", downloading: "baixando", converting: "convertendo", saving: "salvando", done: "pronto", error: "erro" }[safeState];
+    if (item.error) detail.textContent = item.error;
     li.appendChild(badge);
   }
   return li;

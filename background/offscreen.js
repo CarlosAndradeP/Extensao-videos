@@ -11,7 +11,7 @@ const WORKER_URL = `${FFMPEG_BASE}/worker.js`;
 let ffmpeg = null;
 let ffmpegReady = false;
 let ffmpegLogs = [];
-const pendingChunks = new Map(); // jobId -> Uint8Array[]
+const pendingChunks = new Map(); // jobId -> faixas, cada uma com blocos Uint8Array
 const blobUrls = new Set();
 let conversionQueue = Promise.resolve();
 
@@ -46,9 +46,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
       switch (msg.type) {
-        case "FETCH_AUDIO": {
-          await fetchAudio(msg);
+        case "FETCH_MEDIA": {
+          const key = jobKey(msg);
+          pendingChunks.delete(key);
+          const tracks = [];
+          for (const track of msg.tracks) {
+            tracks.push(await fetchTrack(msg, track, tracks.length));
+          }
+          pendingChunks.set(key, tracks);
           sendResponse({ ok: true });
+          break;
+        }
+        case "SAVE_VIDEO": {
+          const tracks = pendingChunks.get(jobKey(msg));
+          pendingChunks.delete(jobKey(msg));
+          if (!tracks?.length) throw new Error("Vídeo ausente");
+          const parts = tracks.length === 1 ? tracks[0] :
+            [await enqueueConversion(() => muxVideo(tracks, msg.jobId))];
+          const url = URL.createObjectURL(new Blob(parts, { type: "video/mp4" }));
+          blobUrls.add(url);
+          sendResponse({ ok: true, url, filename: renderName(msg.nameTemplate, msg.metadata) });
           break;
         }
         case "RESET_CHUNKS": {
@@ -80,12 +97,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
-async function fetchAudio(msg) {
-  const key = jobKey(msg);
-  pendingChunks.delete(key);
-  const url = new URL(msg.url);
+async function fetchTrack(msg, track, index) {
+  const url = new URL(track.url);
   if (url.protocol !== "https:" || !url.hostname.endsWith(".googlevideo.com")) {
-    throw new Error("Servidor de áudio inválido");
+    throw new Error("Servidor de mídia inválido");
   }
   const controller = new AbortController();
   let timer;
@@ -104,9 +119,11 @@ async function fetchAudio(msg) {
     if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
     const range = res.headers.get("content-range");
     if (res.status === 206 && !/^bytes 0-\d+\/\d+$/i.test(range || "")) {
-      throw new Error("Intervalo de áudio inválido");
+      throw new Error("Intervalo de mídia inválido");
     }
-    const total = Number(msg.contentLength) || Number(range?.split("/")[1]) || Number(res.headers.get("content-length"));
+    const total = Number(track.contentLength) || Number(range?.split("/")[1]) || Number(res.headers.get("content-length"));
+    const offset = index ? msg.tracks[0].contentLength : 0;
+    const size = msg.tracks.length === 1 ? total : msg.tracks.reduce((sum, t) => sum + t.contentLength, 0);
     const reader = res.body.getReader();
     while (true) {
       const { done, value } = await reader.read();
@@ -116,11 +133,11 @@ async function fetchAudio(msg) {
       chunks.push(value);
       if (Date.now() - lastUpdate >= 300) {
         lastUpdate = Date.now();
-        chrome.runtime.sendMessage({ type: "AUDIO_PROGRESS", tabId: msg.tabId, jobId: msg.jobId, received, total }).catch(() => {});
+        chrome.runtime.sendMessage({ type: "MEDIA_PROGRESS", tabId: msg.tabId, jobId: msg.jobId, received: received + offset, total: size }).catch(() => {});
       }
     }
-    if (!received || (total && received !== total)) throw new Error("Áudio incompleto (" + received + "/" + total + " bytes)");
-    pendingChunks.set(key, chunks);
+    if (!received || (total && received !== total)) throw new Error("Arquivo incompleto (" + received + "/" + total + " bytes)");
+    return chunks;
   } catch (error) {
     if (controller.signal.aborted) throw new Error("Tempo de espera esgotado");
     throw error;
@@ -130,9 +147,28 @@ async function fetchAudio(msg) {
   }
 }
 
+async function muxVideo(tracks, jobId) {
+  await loadFFmpeg();
+  const id = safeFileId(jobId);
+  const video = id + "-video.mp4", audio = id + "-audio.m4a", output = id + ".mp4";
+  try {
+    for (const name of [video, audio]) {
+      const data = await new Blob(tracks.shift()).arrayBuffer();
+      await ffmpeg.writeFile(name, new Uint8Array(data));
+    }
+    const code = await ffmpeg.exec(["-i", video, "-i", audio, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", output]);
+    if (code !== 0) throw new Error("Não foi possível juntar vídeo e áudio");
+    return await ffmpeg.readFile(output);
+  } finally {
+    for (const name of [video, audio, output]) {
+      try { await ffmpeg.deleteFile(name); } catch {}
+    }
+  }
+}
+
 async function convert(msg) {
   const key = jobKey(msg);
-  const chunks = pendingChunks.get(key) || [];
+  const chunks = pendingChunks.get(key)?.[0] || [];
   pendingChunks.delete(key);
   if (!chunks.length) return { ok: false, error: "no_input_chunks" };
 

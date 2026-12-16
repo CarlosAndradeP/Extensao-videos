@@ -36,7 +36,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case "CONVERSION_ACTIVE":
           sendResponse({ ok: true });
           break;
-        case "AUDIO_PROGRESS": {
+        case "MEDIA_PROGRESS": {
           if (activeSingleTabs.get(msg.tabId) === msg.jobId) {
             const pct = msg.total ? Math.min(90, Math.floor(90 * msg.received / msg.total)) : 0;
             progressSingle(pct, "baixando " + Math.floor(msg.received / 1024) + " KB", false, false, msg.tabId, msg.jobId);
@@ -53,11 +53,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           break;
         }
         case "DOWNLOAD_SINGLE": {
-          sendResponse(await beginSingle(msg.tabId, msg.quality));
+          sendResponse(await beginSingle(msg.tabId, msg.quality, msg.format));
           break;
         }
         case "DOWNLOAD_PLAYLIST": {
-          sendResponse(await beginPlaylist(msg.tabId, msg.quality, msg.items, msg.indexes));
+          sendResponse(await beginPlaylist(msg.tabId, msg.quality, msg.items, msg.indexes, msg.format));
           break;
         }
         case "GET_QUEUE": {
@@ -91,7 +91,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // --------------------------------------------------
 // Pipeline de vídeo único
 // --------------------------------------------------
-async function beginSingle(tabId, quality) {
+async function beginSingle(tabId, quality, format) {
   await recoveryReady;
   if (!Number.isInteger(tabId)) return { ok: false, error: "invalid_tab_id" };
   const activeJobId = activeSingleTabs.get(tabId);
@@ -102,7 +102,7 @@ async function beginSingle(tabId, quality) {
     jobId, tabId, type: "single", state: "running", pct: 0,
     status: "resolvendo...", error: false, done: false, updatedAt: Date.now(),
   });
-  downloadSingle(tabId, quality, jobId).catch((err) => {
+  downloadSingle(tabId, quality, jobId, format).catch((err) => {
     console.error("[yt-mp3][single]", err);
     progressSingle(0, "erro: " + errorMessage(err), true, true, tabId, jobId);
   }).finally(() => {
@@ -111,12 +111,36 @@ async function beginSingle(tabId, quality) {
   return { ok: true, jobId };
 }
 
-async function downloadSingle(tabId, quality, jobId) {
+async function downloadSingle(tabId, quality, jobId, format) {
   progressSingle(0, "resolvendo…", false, false, tabId, jobId);
-  const info = await streamToOffscreen(tabId, quality, jobId);
-
-  // 4. buscar thumbnail (capa) para embutir (se habilitado)
   const opts = await chrome.storage.sync.get(DEFAULTS);
+  await saveMedia(tabId, quality, jobId, format, opts, undefined, async (status) => {
+    progressSingle(95, status, false, false, tabId, jobId);
+  });
+  progressSingle(100, "concluído", false, true, tabId, jobId);
+}
+
+async function saveMedia(tabId, quality, jobId, format, opts, videoId, report) {
+  const info = await streamToOffscreen(tabId, quality, jobId, videoId, format);
+  const video = format === "mp4";
+  try {
+    await report(video ? (info.tracks.length === 2 ? "juntando vídeo e áudio…" : "salvando vídeo…") : "convertendo…");
+    const file = video ? await offscreenMessage({
+      type: "SAVE_VIDEO", jobId, metadata: info.metadata, nameTemplate: opts.nameTemplate,
+    }) : await makeMp3(tabId, jobId, quality, info, opts);
+    if (!file?.ok) throw new Error(file?.error || "Falha ao preparar arquivo");
+    try {
+      await downloadAndWait(file.url, sanitizeFilename(file.filename, video ? "mp4" : "mp3"));
+    } finally {
+      await offscreenMessage({ type: "REVOKE_URL", url: file.url });
+    }
+  } catch (error) {
+    await offscreenMessage({ type: "RESET_CHUNKS", jobId });
+    throw error;
+  }
+}
+
+async function makeMp3(tabId, jobId, quality, info, opts) {
   let thumbnailBytes = null;
   if (opts.embedThumbnail && info.thumbnail) {
     try {
@@ -128,9 +152,7 @@ async function downloadSingle(tabId, quality, jobId) {
     } catch (e) { /* sem capa, sem problema */ }
   }
 
-  // 5. converter no offscreen
-  progressSingle(95, "convertendo…", false, false, tabId, jobId);
-  const mp3 = await offscreenMessage({
+  return offscreenMessage({
     type: "CONVERT",
     tabId,
     jobId,
@@ -142,24 +164,12 @@ async function downloadSingle(tabId, quality, jobId) {
     embedThumbnail: opts.embedThumbnail,
     nameTemplate: opts.nameTemplate,
   });
-  if (!mp3 || !mp3.ok) {
-    progressSingle(100, "erro na conversão: " + (mp3 && mp3.error), true, true, tabId, jobId);
-    return;
-  }
-  // 6. download via chrome.downloads
-  progressSingle(99, "salvando…", false, false, tabId, jobId);
-  try {
-    await downloadAndWait(mp3.url, sanitizeFilename(mp3.filename));
-  } finally {
-    await offscreenMessage({ type: "REVOKE_URL", url: mp3.url });
-  }
-  progressSingle(100, "concluído", false, true, tabId, jobId);
 }
 
 // --------------------------------------------------
 // Pipeline de playlist
 // --------------------------------------------------
-async function beginPlaylist(tabId, quality, requestedItems, indexes) {
+async function beginPlaylist(tabId, quality, requestedItems, indexes, format) {
   await recoveryReady;
   if (!Number.isInteger(tabId)) return { ok: false, error: "invalid_tab_id" };
   const activeJobId = activePlaylistTabs.get(tabId);
@@ -174,7 +184,7 @@ async function beginPlaylist(tabId, quality, requestedItems, indexes) {
     jobId, tabId, type: "playlist", state: "running", pct: 0,
     status: "preparando fila...", error: false, done: false, updatedAt: Date.now(),
   });
-  downloadPlaylist(tabId, quality, items, indexes, jobId).catch((err) => {
+  downloadPlaylist(tabId, quality, items, indexes, jobId, format).catch((err) => {
     console.error("[yt-mp3][playlist]", err);
     progressPlaylist({ tabId, jobId, done: true, error: true, message: errorMessage(err) });
   }).finally(() => {
@@ -183,7 +193,7 @@ async function beginPlaylist(tabId, quality, requestedItems, indexes) {
   return { ok: true, jobId };
 }
 
-async function downloadPlaylist(tabId, quality, requestedItems, indexes, jobId) {
+async function downloadPlaylist(tabId, quality, requestedItems, indexes, jobId, format) {
   const report = (payload) => progressPlaylist({ tabId, jobId, ...payload });
   let items = requestedItems;
   if (!items) {
@@ -206,40 +216,11 @@ async function downloadPlaylist(tabId, quality, requestedItems, indexes, jobId) 
     await persistQueue(queue, tabId);
     report({ queue, current: it.title, overallPct: Math.round((done / items.length) * 100) });
     try {
-      const info = await streamToOffscreen(tabId, quality, itemJobId, it.videoId);
-      queue[i].state = "converting";
-      await persistQueue(queue, tabId);
-      report({ queue, current: it.title });
-
-      let thumbnailBytes = null;
-      if (opts.embedThumbnail && info.thumbnail) {
-        try {
-          const r = await fetch(info.thumbnail);
-          if (r.ok) {
-            const ab = await r.arrayBuffer();
-            thumbnailBytes = Array.from(new Uint8Array(ab));
-          }
-        } catch {}
-      }
-
-      const mp3 = await offscreenMessage({
-        type: "CONVERT",
-        tabId,
-        jobId: itemJobId,
-        quality,
-        mimeType: info.mimeType,
-        metadata: info.metadata,
-        thumbnailBytes,
-        embedId3: opts.embedId3,
-        embedThumbnail: opts.embedThumbnail,
-        nameTemplate: opts.nameTemplate,
+      await saveMedia(tabId, quality, itemJobId, format, opts, it.videoId, async () => {
+        queue[i].state = format === "mp4" ? "saving" : "converting";
+        await persistQueue(queue, tabId);
+        report({ queue, current: it.title });
       });
-      if (!mp3 || !mp3.ok) throw new Error(mp3 && mp3.error ? mp3.error : "convert_failed");
-      try {
-        await downloadAndWait(mp3.url, sanitizeFilename(mp3.filename));
-      } finally {
-        await offscreenMessage({ type: "REVOKE_URL", url: mp3.url });
-      }
       queue[i].state = "done";
     } catch (err) {
       console.error("[yt-mp3][playlist]", it.videoId, err);
@@ -256,13 +237,13 @@ async function downloadPlaylist(tabId, quality, requestedItems, indexes, jobId) 
 
 // A aba resolve o vídeo. O documento da extensão tem permissão para ler
 // googlevideo e mantém os bytes no mesmo contexto que fará a conversão.
-async function streamToOffscreen(tabId, quality, jobId, videoId) {
+async function streamToOffscreen(tabId, quality, jobId, videoId, format) {
   await ensureOffscreen();
   const excludedClients = [];
   const errors = [];
   for (let attempt = 0; attempt < 3; attempt++) {
     const info = await sendToContent(tabId, {
-      type: videoId ? "RESOLVE_AUDIO_BY_ID" : "RESOLVE_AUDIO",
+      type: "RESOLVE_MEDIA", format,
       videoId, quality, excludedClients,
     });
     if (!info?.ok) {
@@ -272,7 +253,7 @@ async function streamToOffscreen(tabId, quality, jobId, videoId) {
       videoId = info.videoId;
       excludedClients.push(info.client);
       const result = await offscreenMessage({
-        type: "FETCH_AUDIO", tabId, jobId, url: info.url, contentLength: info.contentLength,
+        type: "FETCH_MEDIA", tabId, jobId, tracks: info.tracks || [{ url: info.url, contentLength: info.contentLength }],
       });
       if (result?.ok) return info;
       errors.push(info.client + " " + (result?.error || "transferência interrompida"));
@@ -375,7 +356,7 @@ async function recoverInterruptedStates() {
   for (const [key, value] of Object.entries(saved)) {
     if (!key.startsWith("__queue:") || !Array.isArray(value)) continue;
     const queue = value.map((item) => (
-      item.state === "downloading" || item.state === "converting"
+      item.state === "downloading" || item.state === "converting" || item.state === "saving"
         ? { ...item, state: "error", error: "service_worker_restarted" }
         : item
     ));
@@ -443,11 +424,10 @@ async function downloadAndWait(url, filename) {
   return downloadId;
 }
 
-function sanitizeFilename(name) {
+function sanitizeFilename(name, extension) {
   let cleaned = String(name || "audio.mp3").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/\s+/g, " ").trim();
-  if (!/\.mp3$/i.test(cleaned)) cleaned += ".mp3";
-  if (cleaned.length > 200) cleaned = cleaned.slice(0, 196).replace(/[. ]+$/g, "") + ".mp3";
-  return cleaned || "audio.mp3";
+  const base = cleaned.replace(/\.mp[34]$/i, "").slice(0, 196).replace(/[. ]+$/g, "");
+  return (base || "download") + "." + extension;
 }
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 function errorMessage(err) { return String(err && err.message ? err.message : err); }

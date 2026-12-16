@@ -6,7 +6,7 @@
 </head>
 <body>
   <header>
-    <h1>YouTube &rarr; MP3</h1>
+    <h1>YouTube &rarr; MP3 e MP4</h1>
     <div id="status-pill" class="pill idle">ocioso</div>
   </header>
 
@@ -16,6 +16,13 @@
   </section>
 
   <section class="card quality">
+    <label for="format">Formato</label>
+    <select id="format">
+      <option value="mp3">Áudio (MP3)</option>
+      <option value="mp4">Vídeo com som (MP4)</option>
+    </select>
+  </section>
+  <section id="audio-settings" class="card quality">
     <label for="quality">Qualidade</label>
     <select id="quality">
       <option value="128k">128 kbps (padrão)</option>
@@ -24,6 +31,7 @@
       <option value="320k">320 kbps (upscale)</option>
     </select>
   </section>
+  <p id="video-settings" class="card muted hidden">Melhor resolução compatível até 1080p, sem recodificação.</p>
 
   <section id="single-actions" class="card hidden">
     <button id="btn-download" class="primary">Baixar MP3</button>
