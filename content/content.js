@@ -203,9 +203,50 @@
     };
   }
 
-  // TV/WEB frequentemente retornam apenas metadados SABR, sem URL HTTP nos
-  // formatos de áudio. Estes clientes entregam URLs diretas neste bundle.
-  const STREAM_CLIENTS = ["ANDROID_VR", "IOS", "ANDROID"];
+  const STREAM_CLIENTS = ["VISIONOS", "ANDROID_VR", "IOS", "ANDROID"];
+
+  // O bundle local de youtubei.js ainda não reconhece VISIONOS. Normalize
+  // apenas os campos consumidos pela seleção de faixas e pelo conversor.
+  async function getVisionInfo(yt, videoId) {
+    const session = yt.session.context.client;
+    const client = {
+      clientName: "VISIONOS", clientVersion: "1.02",
+      deviceMake: "Apple", deviceModel: "RealityDevice17,1",
+      osName: "visionOS", osVersion: "26.5.23O471",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+      visitorData: session.visitorData, hl: session.hl, gl: session.gl,
+    };
+    const response = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+      method: "POST", credentials: "include", signal: AbortSignal.timeout(15000),
+      headers: {
+        "Content-Type": "application/json", "X-YouTube-Client-Name": "101",
+        "X-YouTube-Client-Version": client.clientVersion,
+      },
+      body: JSON.stringify({ videoId, context: { client } }),
+    });
+    if (!response.ok) throw new Error("Player HTTP " + response.status);
+    const { videoDetails, streamingData, playabilityStatus } = await response.json();
+    if (playabilityStatus?.status !== "OK" || videoDetails?.videoId !== videoId || videoDetails?.isLive) {
+      throw new Error(playabilityStatus?.reason || "Vídeo indisponível");
+    }
+    const normalize = f => ({
+      itag: f.itag, url: f.url, bitrate: f.bitrate, average_bitrate: f.averageBitrate,
+      height: f.height, content_length: Number(f.contentLength) || 0, mime_type: f.mimeType,
+      has_audio: Boolean(f.audioQuality || f.audioChannels), has_video: Boolean(f.height),
+      drm_families: f.drmFamilies || f.drmTrackType && [f.drmTrackType],
+    });
+    return {
+      basic_info: {
+        title: videoDetails.title, author: videoDetails.author,
+        thumbnail: videoDetails.thumbnail?.thumbnails?.slice().reverse(),
+      },
+      streaming_data: {
+        hls_manifest_url: streamingData?.hlsManifestUrl,
+        formats: (streamingData?.formats || []).map(normalize),
+        adaptive_formats: (streamingData?.adaptiveFormats || []).map(normalize),
+      },
+    };
+  }
 
   async function resolveByVid(vid, quality, excludedClients = [], output = "mp3") {
     if (!vid) return { ok: false, error: "missing_video_id" };
@@ -216,12 +257,13 @@
     let lastErr = null;
     for (const client of STREAM_CLIENTS.filter((name) => !excludedClients.includes(name))) {
       try {
-        info = await yt.getBasicInfo(vid, { client });
+        info = client === "VISIONOS" ? await getVisionInfo(yt, vid) : await yt.getBasicInfo(vid, { client });
         if (output === "mp4") {
           const tracks = selectVideo(info.streaming_data);
-          if (tracks) {
+          if (tracks || info.streaming_data?.hls_manifest_url) {
             return {
               ok: true, client, videoId: vid, tracks,
+              hls: info.streaming_data.hls_manifest_url,
               metadata: { title: info.basic_info.title, author: info.basic_info.author },
             };
           }
@@ -229,7 +271,7 @@
           info = null;
           continue;
         }
-        if (getDownloadableAudioFormats(info).length) {
+        if (getDownloadableAudioFormats(info).length || info.streaming_data?.hls_manifest_url) {
           selectedClient = client;
           break;
         }
@@ -254,19 +296,16 @@
     if (!format) {
       format = pool.sort((a, b) => formatBitrate(b) - formatBitrate(a))[0] || null;
     }
-    if (!format) return { ok: false, error: "no_audio_format" };
-
-    const url = format.url;
-
     return {
       ok: true,
-      url,
+      url: format?.url,
+      hls: info.streaming_data.hls_manifest_url,
       client: selectedClient,
       videoId: vid,
       quality,
-      itag: format.itag,
-      contentLength: format.content_length || 0,
-      mimeType: format.mime_type,
+      itag: format?.itag,
+      contentLength: format?.content_length || 0,
+      mimeType: format?.mime_type,
       metadata: {
         title: info.basic_info.title,
         author: info.basic_info.author,

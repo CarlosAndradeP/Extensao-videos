@@ -53,7 +53,7 @@ O YouTube **não serve áudio >160k AAC** em geral; 256k/320k só fazem upscale 
 
 1. O popup solicita o download ao service worker. A fila e o progresso ficam em chrome.storage.session.
 2. O script da aba usa youtubei.js para consultar os formatos com URL direta, sem carregar o código do player. Mantenha a aba aberta até a conclusão.
-3. No download direto, o documento offscreen baixa as faixas de googlevideo.com em intervalos de até 1 MiB, validando a sequência e o tamanho. Erros HTTP, transferências incompletas e 25 segundos sem receber dados acionam nova tentativa com outro cliente disponível (até três tentativas no total).
+3. O download usa primeiro o cliente VISIONOS. O documento offscreen baixa as faixas de googlevideo.com em intervalos de até 8 MiB, validando a sequência e o tamanho. Se o link direto falhar e houver uma lista HLS compatível, a extensão baixa os segmentos em lotes de três e mantém a ordem original. Se necessário, tenta os clientes ANDROID_VR, IOS e ANDROID. O vídeo pode ficar pausado.
 4. O documento offscreen prepara um arquivo por vez e cria uma URL local. O service worker salva o arquivo com chrome.downloads e libera essa URL.
 5. Se um vídeo falhar, a playlist registra o erro e segue para o próximo item.
 

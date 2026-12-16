@@ -55,6 +55,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: true });
           break;
         }
+        case "FETCH_HLS": {
+          const key = jobKey(msg);
+          pendingChunks.delete(key);
+          const tracks = await fetchHls(msg);
+          pendingChunks.set(key, tracks);
+          sendResponse({ ok: true, trackCount: tracks.length });
+          break;
+        }
         case "FETCH_MEDIA": {
           const key = jobKey(msg);
           pendingChunks.delete(key);
@@ -106,11 +114,76 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
-async function fetchTrack(msg, track, index) {
-  const url = new URL(track.url);
+function mediaUrl(value) {
+  const url = new URL(value);
   if (url.protocol !== "https:" || !url.hostname.endsWith(".googlevideo.com")) {
     throw new Error("Servidor de mídia inválido");
   }
+  return url;
+}
+
+async function hlsResource(value, playlist = false) {
+  const url = mediaUrl(value);
+  const response = await fetch(url, { credentials: "omit", signal: AbortSignal.timeout(25000) });
+  if (response.status !== 200) throw new Error("HTTP " + response.status);
+  if (playlist) {
+    const lines = (await response.text()).trim().split(/\r?\n/);
+    if (lines[0] !== "#EXTM3U" || lines.some(line => /^#EXT-X-(?:SESSION-)?KEY:/.test(line))) {
+      throw new Error("Manifesto HLS inválido ou protegido");
+    }
+    return lines;
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (!bytes.length) throw new Error("Segmento HLS vazio");
+  return bytes;
+}
+
+async function fetchHls(msg) {
+  const master = await hlsResource(msg.url, true);
+  const audio = new Map();
+  const variants = [];
+  for (const [i, line] of master.entries()) {
+    if (line.startsWith("#EXT-X-MEDIA:") && line.includes("TYPE=AUDIO")) {
+      const id = /GROUP-ID="([^"]+)"/.exec(line)?.[1];
+      const uri = /URI="([^"]+)"/.exec(line)?.[1];
+      if (id && uri && (!audio.has(id) || line.includes("DEFAULT=YES"))) audio.set(id, uri);
+    }
+    if (!line.startsWith("#EXT-X-STREAM-INF:") || !line.includes("avc1")) continue;
+    const height = Number(/RESOLUTION=\d+x(\d+)/.exec(line)?.[1]);
+    const group = /AUDIO="([^"]+)"/.exec(line)?.[1];
+    if (height && height <= 1080) variants.push({ height, group, url: master[i + 1], aac: line.includes("mp4a.40.2") });
+  }
+  const best = variants.filter(v => audio.has(v.group))
+    .sort((a, b) => Number(b.aac) - Number(a.aac) || b.height - a.height)[0];
+  if (!best) throw new Error("HLS sem faixas compatíveis");
+  const urls = [audio.get(best.group)];
+  if (msg.video) urls.unshift(best.url);
+  const tracks = [];
+  let received = 0;
+  for (const url of urls) {
+    const lines = await hlsResource(url, true);
+    const segments = lines.filter(line => line && !line.startsWith("#"));
+    if (!lines.includes("#EXT-X-ENDLIST") || !segments.length ||
+        lines.some(line => /^#EXT-X-(MAP|BYTERANGE):/.test(line)) ||
+        segments.length !== lines.filter(line => line.startsWith("#EXTINF:")).length) {
+      throw new Error("Lista HLS incompleta ou incompatível");
+    }
+    const chunks = [];
+    for (let i = 0; i < segments.length; i += 3) {
+      const batch = await Promise.all(segments.slice(i, i + 3).map(segment => hlsResource(segment)));
+      chunks.push(...batch);
+      for (const bytes of batch) received += bytes.length;
+      const fraction = (tracks.length + chunks.length / segments.length) / urls.length;
+      chrome.runtime.sendMessage({ type: "MEDIA_PROGRESS", tabId: msg.tabId, jobId: msg.jobId,
+        received, total: Math.ceil(received / fraction) }).catch(() => {});
+    }
+    tracks.push(chunks);
+  }
+  return tracks;
+}
+
+async function fetchTrack(msg, track, index) {
+  const url = mediaUrl(track.url);
   const controller = new AbortController();
   let timer;
   const resetTimeout = () => {
@@ -119,7 +192,7 @@ async function fetchTrack(msg, track, index) {
   };
   const chunks = [];
   // O servidor pode recusar intervalos abertos mesmo com uma URL válida.
-  const blockSize = 1024 * 1024;
+  const blockSize = 8 * 1024 * 1024;
   let total = Number(track.contentLength) || 0;
   let received = 0;
   let lastUpdate = 0;

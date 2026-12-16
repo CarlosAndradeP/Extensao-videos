@@ -141,7 +141,7 @@ async function saveMedia(tabId, quality, jobId, format, opts, videoId, report) {
     } else {
       info = await streamToOffscreen(tabId, quality, jobId, videoId, format);
     }
-    await report(video ? (info.tracks.length === 2 ? "juntando vídeo e áudio…" : "salvando vídeo…") : "convertendo…");
+    await report(video ? (info.trackCount === 2 ? "juntando vídeo e áudio…" : "salvando vídeo…") : "convertendo…");
     const file = video ? await offscreenMessage({
       type: "SAVE_VIDEO", jobId, metadata: info.metadata, nameTemplate: opts.nameTemplate,
     }) : await makeMp3(tabId, jobId, quality, info, opts);
@@ -258,7 +258,7 @@ async function streamToOffscreen(tabId, quality, jobId, videoId, format) {
   await ensureOffscreen();
   const excludedClients = [];
   const errors = [];
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     const info = await sendToContent(tabId, {
       type: "RESOLVE_MEDIA", format,
       videoId, quality, excludedClients,
@@ -269,11 +269,18 @@ async function streamToOffscreen(tabId, quality, jobId, videoId, format) {
     } else {
       videoId = info.videoId;
       excludedClients.push(info.client);
-      const result = await offscreenMessage({
-        type: "FETCH_MEDIA", tabId, jobId, tracks: info.tracks || [{ url: info.url, contentLength: info.contentLength }],
-      });
-      if (result?.ok) return info;
-      errors.push(info.client + " " + (result?.error || "transferência interrompida"));
+      if (info.tracks || info.url) {
+        const result = await offscreenMessage({
+          type: "FETCH_MEDIA", tabId, jobId, tracks: info.tracks || [{ url: info.url, contentLength: info.contentLength }],
+        });
+        if (result?.ok) return { ...info, trackCount: info.tracks?.length || 1 };
+        errors.push(info.client + " " + (result?.error || "transferência interrompida"));
+      }
+      if (info.hls) {
+        const result = await offscreenMessage({ type: "FETCH_HLS", tabId, jobId, url: info.hls, video: format === "mp4" });
+        if (result?.ok) return { ...info, trackCount: result.trackCount, mimeType: "audio/aac" };
+        errors.push("HLS " + (result?.error || "transferência interrompida"));
+      }
     }
     if (attempt < 2) await sleep(500 * 2 ** attempt);
   }
