@@ -33,6 +33,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
       switch (msg.type) {
+        case "CONVERSION_ACTIVE":
+          sendResponse({ ok: true });
+          break;
+        case "AUDIO_PROGRESS": {
+          if (activeSingleTabs.get(msg.tabId) === msg.jobId) {
+            const pct = msg.total ? Math.min(90, Math.floor(90 * msg.received / msg.total)) : 0;
+            progressSingle(pct, "baixando " + Math.floor(msg.received / 1024) + " KB", false, false, msg.tabId, msg.jobId);
+          }
+          sendResponse({ ok: true });
+          break;
+        }
         case "GET_INFO": {
           sendResponse(await sendToContent(msg.tabId, { type: "GET_INFO" }));
           break;
@@ -102,60 +113,7 @@ async function beginSingle(tabId, quality) {
 
 async function downloadSingle(tabId, quality, jobId) {
   progressSingle(0, "resolvendo…", false, false, tabId, jobId);
-  let info = await sendToContentRetry(tabId, { type: "RESOLVE_AUDIO", quality });
-  // Fallback: se falhar e quality != 128k, re-tenta com 128k (formato 140 m4a, sem PoToken)
-  if ((!info || !info.ok) && quality !== "128k") {
-    progressSingle(5, "tentando fallback 128k…", false, false, tabId, jobId);
-    info = await sendToContentRetry(tabId, { type: "RESOLVE_AUDIO", quality: "128k" });
-  }
-  if (!info || !info.ok) {
-    progressSingle(0, "erro: " + (info && info.error), true, true, tabId, jobId);
-    return;
-  }
-  // 2. assegura offscreen
-  await ensureOffscreen();
-  // 3. pede ao content-script para streamar os chunks, que chegam aqui via CHUNK
-  const totalBytes = info.contentLength || 0;
-  let received = 0;
-  const ok = await new Promise((resolve) => {
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      chrome.runtime.onMessage.removeListener(onChunk);
-      clearTimeout(timeoutId);
-      resolve(value);
-    };
-    const onChunk = (m) => {
-      if (m.type !== "CHUNK" || m.tabId !== tabId || m.jobId !== jobId) return;
-      received += m.bytes;
-      if (totalBytes) {
-        progressSingle(Math.min(90, Math.floor((received / totalBytes) * 90)), `baixando ${Math.floor(received / 1024)}KB`, false, false, tabId, jobId);
-      }
-      if (m.end) {
-        finish(m.ok !== false);
-      }
-    };
-    const timeoutId = setTimeout(() => finish(false), 30 * 60 * 1000);
-    chrome.runtime.onMessage.addListener(onChunk);
-    sendToContent(tabId, {
-      type: "FETCH_AUDIO",
-      tabId,
-      jobId,
-      url: info.url,
-      videoId: info.videoId,
-      quality: info.quality || quality,
-      client: info.client,
-    }).then((started) => {
-      if (!started?.ok) {
-        finish(false);
-      }
-    });
-  });
-  if (!ok) {
-    progressSingle(0, "falha no download", true, true, tabId, jobId);
-    return;
-  }
+  const info = await streamToOffscreen(tabId, quality, jobId);
 
   // 4. buscar thumbnail (capa) para embutir (se habilitado)
   const opts = await chrome.storage.sync.get(DEFAULTS);
@@ -239,7 +197,6 @@ async function downloadPlaylist(tabId, quality, requestedItems, indexes, jobId) 
   const queue = items.map((it) => ({ ...it, state: "queued" }));
   await persistQueue(queue, tabId);
   report({ queue, overallPct: 0, current: "" });
-  await ensureOffscreen();
   const opts = await chrome.storage.sync.get(DEFAULTS);
   let done = 0;
   for (let i = 0; i < items.length; i++) {
@@ -249,12 +206,7 @@ async function downloadPlaylist(tabId, quality, requestedItems, indexes, jobId) 
     await persistQueue(queue, tabId);
     report({ queue, current: it.title, overallPct: Math.round((done / items.length) * 100) });
     try {
-      let info = await sendToContentRetry(tabId, { type: "RESOLVE_AUDIO_BY_ID", videoId: it.videoId, quality });
-      if ((!info || !info.ok) && quality !== "128k") {
-        info = await sendToContentRetry(tabId, { type: "RESOLVE_AUDIO_BY_ID", videoId: it.videoId, quality: "128k" });
-      }
-      if (!info || !info.ok) throw new Error(info && info.error ? info.error : "resolve_failed");
-      await streamToOffscreen(tabId, info, itemJobId);
+      const info = await streamToOffscreen(tabId, quality, itemJobId, it.videoId);
       queue[i].state = "converting";
       await persistQueue(queue, tabId);
       report({ queue, current: it.title });
@@ -302,52 +254,32 @@ async function downloadPlaylist(tabId, quality, requestedItems, indexes, jobId) 
   report({ done: true, error: hasErrors, queue, overallPct: 100 });
 }
 
-// Helper: streama áudio (content->offscreen) mantendo continuidade
-async function streamToOffscreen(tabId, info, jobId) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (error) => {
-      if (settled) return;
-      settled = true;
-      chrome.runtime.onMessage.removeListener(onChunk);
-      clearTimeout(timeoutId);
-      if (error) reject(error);
-      else resolve();
-    };
-    const onChunk = (m) => {
-      if (m.type !== "CHUNK" || m.tabId !== tabId || m.jobId !== jobId) return;
-      if (m.end) {
-        if (m.ok === false) finish(new Error("download_failed: " + (m.error || "")));
-        else finish();
-      }
-    };
-    const timeoutId = setTimeout(() => finish(new Error("download_timeout")), 30 * 60 * 1000);
-    chrome.runtime.onMessage.addListener(onChunk);
-    sendToContent(tabId, {
-      type: "FETCH_AUDIO",
-      tabId,
-      jobId,
-      url: info.url,
-      videoId: info.videoId,
-      quality: info.quality,
-      client: info.client,
-    }).then((started) => {
-      if (!started?.ok) finish(new Error(started?.error || "download_start_failed"));
-    }).catch((err) => finish(err));
-  });
-}
-
-// --------------------------------------------------
-// Retry com backoff exponencial (resolve audio)
-// --------------------------------------------------
-async function sendToContentRetry(tabId, message, attempts = 3) {
-  let last = null;
-  for (let i = 0; i < attempts; i++) {
-    last = await sendToContent(tabId, message);
-    if (last && last.ok) return last;
-    if (i < attempts - 1) await sleep(500 * Math.pow(2, i));
+// A aba resolve o vídeo. O documento da extensão tem permissão para ler
+// googlevideo e mantém os bytes no mesmo contexto que fará a conversão.
+async function streamToOffscreen(tabId, quality, jobId, videoId) {
+  await ensureOffscreen();
+  const excludedClients = [];
+  const errors = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const info = await sendToContent(tabId, {
+      type: videoId ? "RESOLVE_AUDIO_BY_ID" : "RESOLVE_AUDIO",
+      videoId, quality, excludedClients,
+    });
+    if (!info?.ok) {
+      errors.push(info?.error || "Não foi possível localizar o áudio");
+      if (excludedClients.length) break;
+    } else {
+      videoId = info.videoId;
+      excludedClients.push(info.client);
+      const result = await offscreenMessage({
+        type: "FETCH_AUDIO", tabId, jobId, url: info.url, contentLength: info.contentLength,
+      });
+      if (result?.ok) return info;
+      errors.push(info.client + " " + (result?.error || "transferência interrompida"));
+    }
+    if (attempt < 2) await sleep(500 * 2 ** attempt);
   }
-  return last;
+  throw new Error([...new Set(errors)].join(" / "));
 }
 
 // --------------------------------------------------

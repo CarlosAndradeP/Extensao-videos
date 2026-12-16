@@ -41,33 +41,19 @@ Extensão Manifest V3 que baixa vídeos do YouTube e os converte para MP3 inteir
 
 O YouTube **não serve áudio >160k AAC** em geral; 256k/320k só fazem upscale no encoder LAME.
 
-## Arquitetura
+## Fluxo do download
 
-```
-popup.js ──msg──► service worker (sw.js)
-                      │
-                      ├──► content-script ─► youtubei.js ─► stream URL assinado
-                      │       └──► fetch() do áudio (host permitido no manifesto)
-                      │
-                      └──► offscreen document
-                              └──► ffmpeg.wasm (ESM)
-                                   webm/opus/m4a → MP3 + ID3
-                                   └──► chrome.downloads.download()
-```
+1. O popup solicita o download ao service worker. A fila e o progresso ficam em chrome.storage.session.
+2. O script da aba usa youtubei.js para consultar os formatos com URL direta, sem carregar o código do player. Mantenha a aba aberta até a conclusão.
+3. O documento offscreen baixa o áudio diretamente de googlevideo.com com as permissões da extensão. Apenas o progresso volta por mensagem. Erros HTTP, transferências incompletas e 25 segundos sem receber dados acionam nova tentativa com outro cliente disponível (até três tentativas no total).
+4. O FFmpeg converte um item por vez e cria uma URL local. O service worker salva o MP3 com chrome.downloads e libera essa URL.
+5. Se um vídeo falhar, a playlist registra o erro e segue para o próximo item.
 
-- **3 contextos MV3:** o service worker não tem DOM nem WASM pesado; o content-script não pode rodar WASM nem chamar `chrome.downloads`; o offscreen document é o único lugar onde o ffmpeg.wasm pode rodar.
-- **Estado em `chrome.storage.session`** — o popup recupera progresso e trabalhos interrompidos são marcados corretamente para nova tentativa.
-- **Offscreen singleton** — uma única instância do ffmpeg.wasm é reutilizada durante toda a sessão, com conversões serializadas e arquivos isolados por `jobId`.
+## Atualização e testes
 
-## Tratamento de erros
+Após atualizar os arquivos, clique em **Recarregar** na extensão em chrome://extensions ou edge://extensions e atualize a aba do YouTube.
 
-| Cenário | Ação |
-|---------|------|
-| Vídeo privado/restrito | Marca `error` na fila, avança |
-| PO Token exigido / HTTP 403 | Troca o cliente InnerTube (ANDROID_VR → IOS → ANDROID), re-resolve a URL e retenta |
-| URL de stream expirada (~6h) | Re-resolve via youtubei.js e retenta (até 3x com backoff) |
-| Fetch 410 / URL expirada | Re-resolve + retry exponencial |
-| Falha na conversão | Marca `error`, próximo vídeo |
+Para executar os testes locais de transferência sem acessar o YouTube, use Node.js 20 ou superior e rode `node --test tests/download.test.cjs`.
 
 ## Build das libs (já feita, mas documentada)
 
@@ -85,6 +71,7 @@ node node_modules/esbuild/bin/esbuild entry-youtubei.mjs --bundle --format=iife 
 node node_modules/esbuild/bin/esbuild entry-ffmpeg.mjs --bundle --format=esm --platform=browser --target=es2020 --outfile=ffmpeg-esm.js
 # entry-ffmpeg.mjs: import { FFmpeg } from '@ffmpeg/ffmpeg'; self.FFmpegWASM = FFmpeg; export { FFmpeg };
 
+# Preserve a criação do Worker clássico para classWorkerURL em ffmpeg-esm.js, pois o core UMD exige importScripts().
 # @ffmpeg/ffmpeg worker (ESM) — ebuild bundle do worker.js
 node node_modules/esbuild/bin/esbuild node_modules/@ffmpeg/ffmpeg/dist/esm/worker.js --bundle --format=esm --platform=browser --target=es2020 --outfile=worker.js
 
@@ -105,5 +92,5 @@ node node_modules/esbuild/bin/esbuild node_modules/@ffmpeg/ffmpeg/dist/esm/worke
 ## Limitações conhecidas
 
 - Offscreen document executa **1 conversão por vez**; transferências simultâneas são isoladas e aguardam a fila do FFmpeg.
-- `chrome.runtime.sendMessage` usa serialização JSON no Chrome; os chunks são enviados como arrays de bytes e processados em ordem, o que pode ser lento em vídeos muito longos.
+- O áudio e o MP3 ficam em memória durante a conversão. Vídeos longos podem exceder a memória disponível.
 - Vídeos com restrição de idade provavelmente falham (exige login + cliente Web autenticado).

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "109",
   "name": "YouTube -> MP3",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Baixa videos do YouTube e converte para MP3 no cliente via ffmpeg.wasm.",
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"

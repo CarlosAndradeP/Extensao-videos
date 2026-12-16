@@ -46,11 +46,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
       switch (msg.type) {
-        case "APPEND_CHUNK": {
-          const key = jobKey(msg);
-          const arr = pendingChunks.get(key) || [];
-          arr.push(new Uint8Array(msg.data));
-          pendingChunks.set(key, arr);
+        case "FETCH_AUDIO": {
+          await fetchAudio(msg);
           sendResponse({ ok: true });
           break;
         }
@@ -83,13 +80,63 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
+async function fetchAudio(msg) {
+  const key = jobKey(msg);
+  pendingChunks.delete(key);
+  const url = new URL(msg.url);
+  if (url.protocol !== "https:" || !url.hostname.endsWith(".googlevideo.com")) {
+    throw new Error("Servidor de áudio inválido");
+  }
+  const controller = new AbortController();
+  let timer;
+  const resetTimeout = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), 25000);
+  };
+  const chunks = [];
+  let received = 0;
+  let lastUpdate = 0;
+  try {
+    resetTimeout();
+    const res = await fetch(url, {
+      credentials: "omit", signal: controller.signal, headers: { Range: "bytes=0-" },
+    });
+    if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+    const range = res.headers.get("content-range");
+    if (res.status === 206 && !/^bytes 0-\d+\/\d+$/i.test(range || "")) {
+      throw new Error("Intervalo de áudio inválido");
+    }
+    const total = Number(msg.contentLength) || Number(range?.split("/")[1]) || Number(res.headers.get("content-length"));
+    const reader = res.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      resetTimeout();
+      received += value.byteLength;
+      chunks.push(value);
+      if (Date.now() - lastUpdate >= 300) {
+        lastUpdate = Date.now();
+        chrome.runtime.sendMessage({ type: "AUDIO_PROGRESS", tabId: msg.tabId, jobId: msg.jobId, received, total }).catch(() => {});
+      }
+    }
+    if (!received || (total && received !== total)) throw new Error("Áudio incompleto (" + received + "/" + total + " bytes)");
+    pendingChunks.set(key, chunks);
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("Tempo de espera esgotado");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
 async function convert(msg) {
-  await loadFFmpeg();
   const key = jobKey(msg);
   const chunks = pendingChunks.get(key) || [];
   pendingChunks.delete(key);
   if (!chunks.length) return { ok: false, error: "no_input_chunks" };
 
+  await loadFFmpeg();
   const totalLen = chunks.reduce((a, c) => a + c.length, 0);
   if (!totalLen) return { ok: false, error: "empty_input" };
   const input = new Uint8Array(totalLen);
@@ -172,7 +219,11 @@ async function convert(msg) {
 }
 
 function enqueueConversion(task) {
-  const result = conversionQueue.then(task, task);
+  // O processamento de arquivos longos pode superar a janela de inatividade do SW.
+  const heartbeat = setInterval(() => {
+    chrome.runtime.sendMessage({ type: "CONVERSION_ACTIVE" }).catch(() => {});
+  }, 20000);
+  const result = conversionQueue.then(task, task).finally(() => clearInterval(heartbeat));
   conversionQueue = result.catch(() => {});
   return result;
 }

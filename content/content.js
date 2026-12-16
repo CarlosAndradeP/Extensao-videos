@@ -1,9 +1,6 @@
 // ---------------------------------------------------
 // content.js — content-script que usa youtubei.js
-// resolve streams de áudio e também faz o fetch em chunks.
-// Inclui fallback de qualidade, troca de cliente InnerTube e
-// re-resolução de URL expirada ou bloqueada.
-// ---------------------------------------------------
+// Resolve a URL e os metadados na sessão da aba.
 
 (function () {
   if (globalThis.__YT_MP3_CONTENT_LOADED__) return;
@@ -34,7 +31,7 @@
     // para reusar a sessão do YouTube já autenticada na aba.
     const boundFetch = (...args) => globalThis.fetch.apply(globalThis, args);
     const instance = await InnertubeCtor.create({
-      retrieve_player: true,
+      retrieve_player: false,
       fetch: boundFetch,
       credentials: "include",
     });
@@ -69,26 +66,13 @@
             sendResponse(await resolveByVid(videoIdFromUrl(location.href), msg.quality));
             break;
           case "RESOLVE_AUDIO_BY_ID":
-            sendResponse(await resolveByVid(msg.videoId, msg.quality));
+            sendResponse(await resolveByVid(msg.videoId, msg.quality, msg.excludedClients));
             break;
           case "GET_PLAYLIST":
             sendResponse(await getPlaylistMeta(playlistIdFromUrl(location.href)));
             break;
           case "GET_PLAYLIST_FULL":
             sendResponse(await getPlaylistMeta(playlistIdFromUrl(location.href)));
-            break;
-          case "FETCH_AUDIO":
-            fetchAndStream({
-              url: msg.url,
-              videoId: msg.videoId,
-              quality: msg.quality,
-              client: msg.client,
-              jobId: msg.jobId,
-              // Mensagens vindas do service worker não possuem sender.tab.
-              // O ID precisa viajar explicitamente no payload.
-              tabId: msg.tabId,
-            });
-            sendResponse({ ok: true });
             break;
           default:
             sendResponse({ ok: false, error: "unknown_content_message" });
@@ -103,7 +87,7 @@
 
   async function getInfo(vid) {
     const yt = await getInnertube();
-    const info = await yt.getInfo(vid);
+    const info = await yt.getBasicInfo(vid);
     return {
       ok: true,
       title: info.basic_info.title,
@@ -126,18 +110,20 @@
     let lastErr = null;
     for (const client of STREAM_CLIENTS.filter((name) => !excludedClients.includes(name))) {
       try {
-        info = await yt.getInfo(vid, { client });
+        info = await yt.getBasicInfo(vid, { client });
         if (getDownloadableAudioFormats(info).length) {
           selectedClient = client;
           break;
         }
+        lastErr = info.playability_status?.reason || "Nenhum formato de áudio com URL direta disponível";
         info = null;
       } catch (err) {
+        info = null;
         lastErr = err;
       }
     }
     if (!info) {
-      return { ok: false, error: "getInfo_failed: " + String(lastErr && lastErr.message ? lastErr.message : lastErr || "no_streaming_data") };
+      return { ok: false, error: String(lastErr?.message || lastErr || "Nenhum outro cliente disponível") };
     }
 
     const candidates = getDownloadableAudioFormats(info);
@@ -152,12 +138,7 @@
     }
     if (!format) return { ok: false, error: "no_audio_format" };
 
-    // Alguns clientes entregam URL pronta; WEB pode precisar de decipher.
-    let url = format.url;
-    if (!url && typeof format.decipher === "function") {
-      try { url = await format.decipher(yt.session?.player); } catch (e) { return { ok: false, error: "decipher_failed: " + String(e && e.message) }; }
-    }
-    if (!url) return { ok: false, error: "no_stream_url" };
+    const url = format.url;
 
     return {
       ok: true,
@@ -182,81 +163,11 @@
     if (!streaming) return [];
     return [...(streaming.adaptive_formats || []), ...(streaming.formats || [])]
       .filter((format) => format?.has_audio && !format.drm_families?.length)
-      .filter((format) => format.url || format.signature_cipher || format.cipher);
+      .filter((format) => format.url);
   }
 
   function formatBitrate(format) {
     return Number(format.average_bitrate || format.bitrate || 0);
-  }
-
-  // Detecta erros de fetch que indicam URL expirada ou PoToken exigido.
-  async function fetchAndStream({ url, videoId, quality, client, tabId, jobId }) {
-    const MAX_RETRIES = STREAM_CLIENTS.length;
-    const cpn = generateCPN();
-    const rejectedClients = new Set();
-    if (client) rejectedClients.add(client);
-    // Anexa cpn (content playback nonce) - exigido pelo googlevideo em alguns casos.
-    let streamUrl = appendParam(url, "cpn", cpn);
-    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-      try {
-        await sendOffscreen({ target: "offscreen", type: "RESET_CHUNKS", tabId, jobId });
-        // Não envie cookies do youtube.com ao googlevideo. Range explicita que
-        // o arquivo deve ser lido desde o primeiro byte.
-        const res = await fetch(streamUrl, {
-          credentials: "omit",
-          headers: { Range: "bytes=0-" },
-        });
-        if (res.status === 403 || res.status === 410) {
-          // URL expirada ou bloqueada: re-resolve e tenta de novo
-          if (attempt < MAX_RETRIES - 1) {
-            console.warn(`[yt-mp3][content] fetch ${res.status}, re-resolvendo URL (tentativa ${attempt + 2})`);
-            const newInfo = await resolveByVid(
-              videoId,
-              quality || "128k",
-              Array.from(rejectedClients),
-            );
-            if (!newInfo || !newInfo.ok) throw new Error(newInfo?.error || "re_resolve_failed");
-            if (newInfo.client) rejectedClients.add(newInfo.client);
-            streamUrl = appendParam(newInfo.url, "cpn", cpn);
-            await sleep(500 * Math.pow(2, attempt));
-            continue;
-          }
-          throw new Error("url_expired_or_blocked_" + res.status);
-        }
-        if (!res.ok || !res.body) throw new Error("fetch_failed_" + res.status);
-        await pumpBody(res.body, tabId, jobId);
-        await chrome.runtime.sendMessage({ type: "CHUNK", tabId, jobId, bytes: 0, end: true, ok: true });
-        return;
-      } catch (err) {
-        if (attempt === MAX_RETRIES - 1) {
-          await sendOffscreen({ target: "offscreen", type: "RESET_CHUNKS", tabId, jobId }).catch(() => {});
-          chrome.runtime.sendMessage({ type: "CHUNK", tabId, jobId, bytes: 0, end: true, ok: false, error: String(err && err.message ? err.message : err) }).catch(() => {});
-          return;
-        }
-        await sleep(500 * Math.pow(2, attempt));
-      }
-    }
-  }
-
-  async function pumpBody(body, tabId, jobId) {
-    const reader = body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const appended = await sendOffscreen({
-        target: "offscreen",
-        type: "APPEND_CHUNK",
-        tabId,
-        jobId,
-        data: Array.from(value),
-      });
-      if (!appended?.ok) throw new Error(appended?.error || "append_chunk_failed");
-      await chrome.runtime.sendMessage({ type: "CHUNK", tabId, jobId, bytes: value.byteLength, end: false });
-    }
-  }
-
-  function sendOffscreen(message) {
-    return chrome.runtime.sendMessage(message);
   }
 
   async function getPlaylistMeta(plId) {
@@ -309,19 +220,4 @@
     return String(value).split(":").reduce((total, part) => total * 60 + Number(part), 0) || 0;
   }
 
-  function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
-
-  function generateCPN() {
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let s = "";
-    for (let i = 0; i < 16; i++) s += chars[Math.floor(Math.random() * chars.length)];
-    return s;
-  }
-  function appendParam(url, key, value) {
-    try {
-      const u = new URL(url);
-      if (!u.searchParams.has(key)) u.searchParams.set(key, value);
-      return u.toString();
-    } catch { return url + (url.includes("?") ? "&" : "?") + key + "=" + value; }
-  }
 })();
