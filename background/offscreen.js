@@ -46,6 +46,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
       switch (msg.type) {
+        case "RECORD_CHUNK": {
+          const key = jobKey(msg);
+          const tracks = pendingChunks.get(key) || [[]];
+          if (tracks[0].length !== msg.index) throw new Error("Sequência de áudio interrompida");
+          tracks[0].push(Uint8Array.from(atob(msg.data), c => c.charCodeAt(0)));
+          pendingChunks.set(key, tracks);
+          sendResponse({ ok: true });
+          break;
+        }
         case "FETCH_MEDIA": {
           const key = jobKey(msg);
           pendingChunks.delete(key);
@@ -109,33 +118,56 @@ async function fetchTrack(msg, track, index) {
     timer = setTimeout(() => controller.abort(), 25000);
   };
   const chunks = [];
+  // O servidor pode recusar intervalos abertos mesmo com uma URL válida.
+  const blockSize = 1024 * 1024;
+  let total = Number(track.contentLength) || 0;
   let received = 0;
   let lastUpdate = 0;
+  const offset = index ? Number(msg.tracks[0].contentLength) || 0 : 0;
+  const size = msg.tracks.reduce((sum, t) => sum + (Number(t.contentLength) || 0), 0);
   try {
-    resetTimeout();
-    const res = await fetch(url, {
-      credentials: "omit", signal: controller.signal, headers: { Range: "bytes=0-" },
-    });
-    if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
-    const range = res.headers.get("content-range");
-    if (res.status === 206 && !/^bytes 0-\d+\/\d+$/i.test(range || "")) {
-      throw new Error("Intervalo de mídia inválido");
-    }
-    const total = Number(track.contentLength) || Number(range?.split("/")[1]) || Number(res.headers.get("content-length"));
-    const offset = index ? msg.tracks[0].contentLength : 0;
-    const size = msg.tracks.length === 1 ? total : msg.tracks.reduce((sum, t) => sum + t.contentLength, 0);
-    const reader = res.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    do {
       resetTimeout();
-      received += value.byteLength;
-      chunks.push(value);
-      if (Date.now() - lastUpdate >= 300) {
-        lastUpdate = Date.now();
-        chrome.runtime.sendMessage({ type: "MEDIA_PROGRESS", tabId: msg.tabId, jobId: msg.jobId, received: received + offset, total: size }).catch(() => {});
+      const end = Math.min(received + blockSize, total || Infinity) - 1;
+      const res = await fetch(url, {
+        credentials: "omit", signal: controller.signal,
+        headers: { Range: `bytes=${received}-${end}` },
+      });
+      if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+      let expected;
+      if (res.status === 206) {
+        const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(res.headers.get("content-range"));
+        if (!range || Number(range[1]) !== received || Number(range[2]) < received ||
+            Number(range[2]) > end || Number(range[2]) >= Number(range[3]) ||
+            (total && total !== Number(range[3]))) {
+          throw new Error("Intervalo de mídia inválido");
+        }
+        total = Number(range[3]);
+        expected = Number(range[2]) + 1;
+      } else if (res.status === 200 && !received) {
+        // Alguns servidores ignoram Range e enviam o arquivo completo.
+        total ||= Number(res.headers.get("content-length"));
+        expected = total;
+      } else {
+        throw new Error("Servidor não confirmou a continuação do arquivo");
       }
-    }
+      const reader = res.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        resetTimeout();
+        received += value.byteLength;
+        chunks.push(value);
+        if (Date.now() - lastUpdate >= 300) {
+          lastUpdate = Date.now();
+          chrome.runtime.sendMessage({
+            type: "MEDIA_PROGRESS", tabId: msg.tabId, jobId: msg.jobId,
+            received: received + offset, total: msg.tracks.length === 1 ? total : size,
+          }).catch(() => {});
+        }
+      }
+      if (expected && received !== expected) throw new Error("Bloco incompleto (" + received + "/" + expected + " bytes)");
+    } while (received < total);
     if (!received || (total && received !== total)) throw new Error("Arquivo incompleto (" + received + "/" + total + " bytes)");
     return chunks;
   } catch (error) {

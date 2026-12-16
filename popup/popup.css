@@ -51,6 +51,7 @@ button {
 button:disabled { opacity: 0.4; cursor: default; }
 button.primary { background: #c4302b; border-color: #c4302b; width: 100%; font-weight: 600; }
 button.ghost { background: transparent; }
+#btn-record, #btn-cancel-record { width: 100%; margin: 8px 0 4px; }
 
 select, input[type=number] {
   background: #1a1a1a;

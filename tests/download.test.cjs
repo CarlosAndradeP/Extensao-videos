@@ -13,11 +13,12 @@ function setup(fetch) {
     async sendMessage(msg) { messages.push(msg); },
   };
   const context = vm.createContext({
-    chrome: { runtime }, fetch, URL, AbortController, setTimeout, clearTimeout,
+    chrome: { runtime }, fetch, URL, AbortController, setTimeout, clearTimeout, atob,
     console: { error() {} },
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../background/offscreen.js"), "utf8"), context);
   return {
+    send: msg => new Promise(resolve => listener({ target: "offscreen", ...msg }, {}, resolve)),
     messages,
     chunks: vm.runInContext("pendingChunks", context),
     download: (overrides = {}) => new Promise(resolve => listener({
@@ -26,6 +27,17 @@ function setup(fetch) {
     }, {}, resolve)),
   };
 }
+
+test("gravação exige blocos em sequência e libera o áudio ao cancelar", async () => {
+  const app = setup(() => assert.fail("gravação não usa fetch"));
+  const chunk = { type: "RECORD_CHUNK", jobId: "rec", index: 0, data: btoa("abc") };
+  assert.equal((await app.send(chunk)).ok, true);
+  assert.match((await app.send({ ...chunk, index: 2 })).error, /Sequência/);
+  assert.equal((await app.send({ ...chunk, index: 1, data: btoa("def") })).ok, true);
+  assert.equal(Buffer.concat(app.chunks.get("rec")[0]).toString(), "abcdef");
+  await app.send({ type: "RESET_CHUNKS", jobId: "rec" });
+  assert.equal(app.chunks.size, 0);
+});
 
 test("mantém o áudio no offscreen e envia apenas o progresso", async () => {
   const app = setup(async (_, options) => {
@@ -47,9 +59,38 @@ test("informa HTTP 403 e descarta os bytes da tentativa anterior", async () => {
 
 test("não converte um download truncado", async () => {
   const app = setup(async () => new Response("abc", {
-    status: 206, headers: { "Content-Range": "bytes 0-2/10" },
+    status: 206, headers: { "Content-Range": "bytes 0-9/10" },
   }));
   assert.match((await app.download()).error, /incompleto/);
+  assert.equal(app.chunks.size, 0);
+});
+
+test("usa intervalos fechados e junta o último bloco sem repetir bytes", async () => {
+  const requests = [];
+  const app = setup(async (_, { headers }) => {
+    requests.push(headers.Range);
+    if (headers.Range === "bytes=0-1048575") {
+      return new Response(new Uint8Array(1048576), {
+        status: 206, headers: { "Content-Range": "bytes 0-1048575/1048579" },
+      });
+    }
+    if (headers.Range !== "bytes=1048576-1048578") return new Response(null, { status: 403 });
+    return new Response("fim", {
+      status: 206, headers: { "Content-Range": "bytes 1048576-1048578/1048579" },
+    });
+  });
+  assert.equal((await app.download()).ok, true);
+  assert.equal(requests.length, 2);
+  const data = Buffer.concat(app.chunks.get("test")[0]);
+  assert.equal(data.length, 1048579);
+  assert.equal(data.subarray(-3).toString(), "fim");
+});
+
+test("descarta a transferência se o servidor repetir um intervalo", async () => {
+  const app = setup(async () => new Response("abc", {
+    status: 206, headers: { "Content-Range": "bytes 0-2/6" },
+  }));
+  assert.match((await app.download()).error, /Intervalo/);
   assert.equal(app.chunks.size, 0);
 });
 

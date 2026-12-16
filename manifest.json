@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "109",
   "name": "YouTube → MP3 e MP4",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Salva vídeos do YouTube com som em MP4 ou extrai o áudio em MP3 localmente.",
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"

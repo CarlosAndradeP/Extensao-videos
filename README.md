@@ -21,6 +21,12 @@ Salva o vídeo com som em MP4 ou extrai o áudio em MP3. Todo o processamento oc
 
 O modo MP4 seleciona a maior resolução H.264 compatível até 1080p entre os formatos disponíveis no cliente usado. Se o vídeo já inclui som, o arquivo é salvo diretamente. Se as faixas vêm separadas, o FFmpeg junta imagem e áudio sem recodificar. Se não houver uma combinação compatível, a extensão mostra um erro.
 
+### Se o YouTube recusar o download com HTTP 403
+
+Para vídeos que você tem autorização para gravar, abra a página do vídeo individual e aguarde o início da reprodução. Em **Áudio (MP3)**, escolha **Gravar reprodução em MP3**. A extensão volta ao início e grava apenas a faixa de áudio do player em tempo real. Não usa o microfone. O popup pode ser fechado, mas deixe a aba aberta e o vídeo tocando em velocidade normal até o fim. Para descartar a gravação, abra o popup e clique em **Cancelar gravação**.
+
+Essa opção depende do suporte do navegador a `captureStream` e `MediaRecorder`. A gravação passa por Opus antes da conversão para MP3, o que pode reduzir a fidelidade. A opção não se aplica a transmissões ao vivo, conteúdo protegido, MP4 ou processamento automático de playlists. Mudanças de vídeo, anúncios, saltos e mudanças de velocidade podem interromper a gravação.
+
 ### Playlist
 1. Abra `youtube.com/playlist?list=...`.
 2. Marque/desmarque os vídeos, use **Selecionar tudo**, **Inverter** ou filtre por duração.
@@ -47,7 +53,7 @@ O YouTube **não serve áudio >160k AAC** em geral; 256k/320k só fazem upscale 
 
 1. O popup solicita o download ao service worker. A fila e o progresso ficam em chrome.storage.session.
 2. O script da aba usa youtubei.js para consultar os formatos com URL direta, sem carregar o código do player. Mantenha a aba aberta até a conclusão.
-3. O documento offscreen baixa as faixas diretamente de googlevideo.com com as permissões da extensão. Apenas o progresso volta por mensagem. Erros HTTP, transferências incompletas e 25 segundos sem receber dados acionam nova tentativa com outro cliente disponível (até três tentativas no total).
+3. No download direto, o documento offscreen baixa as faixas de googlevideo.com em intervalos de até 1 MiB, validando a sequência e o tamanho. Erros HTTP, transferências incompletas e 25 segundos sem receber dados acionam nova tentativa com outro cliente disponível (até três tentativas no total).
 4. O documento offscreen prepara um arquivo por vez e cria uma URL local. O service worker salva o arquivo com chrome.downloads e libera essa URL.
 5. Se um vídeo falhar, a playlist registra o erro e segue para o próximo item.
 

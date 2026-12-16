@@ -36,6 +36,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case "CONVERSION_ACTIVE":
           sendResponse({ ok: true });
           break;
+        case "RECORD_PROGRESS": {
+          const tabId = sender.tab?.id;
+          const active = activeSingleTabs.get(tabId) === msg.jobId;
+          if (active) progressSingle(Math.floor(msg.pct * 0.9), "gravando áudio " + msg.pct + "%", false, false, tabId, msg.jobId);
+          sendResponse({ ok: active });
+          break;
+        }
+        case "CANCEL_RECORDING":
+          sendResponse(await sendToContent(msg.tabId, { type: "CANCEL_RECORDING" }));
+          break;
         case "MEDIA_PROGRESS": {
           if (activeSingleTabs.get(msg.tabId) === msg.jobId) {
             const pct = msg.total ? Math.min(90, Math.floor(90 * msg.received / msg.total)) : 0;
@@ -121,9 +131,16 @@ async function downloadSingle(tabId, quality, jobId, format) {
 }
 
 async function saveMedia(tabId, quality, jobId, format, opts, videoId, report) {
-  const info = await streamToOffscreen(tabId, quality, jobId, videoId, format);
   const video = format === "mp4";
   try {
+    let info;
+    if (format === "record") {
+      await ensureOffscreen();
+      info = await sendToContent(tabId, { type: "RECORD_AUDIO", jobId });
+      if (!info?.ok) throw new Error(info?.error || "Gravação interrompida");
+    } else {
+      info = await streamToOffscreen(tabId, quality, jobId, videoId, format);
+    }
     await report(video ? (info.tracks.length === 2 ? "juntando vídeo e áudio…" : "salvando vídeo…") : "convertendo…");
     const file = video ? await offscreenMessage({
       type: "SAVE_VIDEO", jobId, metadata: info.metadata, nameTemplate: opts.nameTemplate,
@@ -259,6 +276,10 @@ async function streamToOffscreen(tabId, quality, jobId, videoId, format) {
       errors.push(info.client + " " + (result?.error || "transferência interrompida"));
     }
     if (attempt < 2) await sleep(500 * 2 ** attempt);
+  }
+  if (errors.some(error => error.includes("HTTP 403"))) {
+    const hint = format === "mp4" ? "" : " Para salvar o áudio, abra o vídeo e use Gravar reprodução.";
+    throw new Error("O YouTube recusou o download direto (HTTP 403)." + hint);
   }
   throw new Error([...new Set(errors)].join(" / "));
 }

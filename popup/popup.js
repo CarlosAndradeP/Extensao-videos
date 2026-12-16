@@ -6,6 +6,7 @@ let pageType = null;
 function updateFormat() {
   const video = $("format").value === "mp4";
   $("audio-settings").classList.toggle("hidden", video);
+  $("record-actions").classList.toggle("hidden", video);
   $("video-settings").classList.toggle("hidden", !video);
   $("btn-download").textContent = video ? "Baixar vídeo MP4" : "Baixar MP3";
   $("btn-download-playlist").textContent = video ? "Baixar selecionados em MP4" : "Baixar selecionados em MP3";
@@ -43,19 +44,31 @@ $("quality").addEventListener("change", (e) => {
 });
 
 // Botão: baixar vídeo único
-$("btn-download").addEventListener("click", async () => {
+$("btn-download").addEventListener("click", () => startSingle($("format").value));
+$("btn-record").addEventListener("click", () => startSingle("record"));
+$("btn-cancel-record").addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "CANCEL_RECORDING", tabId: currentTab.id });
+});
+
+function singleControls(busy, recording) {
+  $("btn-download").disabled = busy;
+  $("btn-record").disabled = busy;
+  $("btn-cancel-record").classList.toggle("hidden", !busy || !recording);
+}
+
+async function startSingle(format) {
   if (!currentTab || pageType !== "single") return;
   const quality = $("quality").value;
-  $("btn-download").disabled = true;
+  singleControls(true, format === "record");
   $("single-progress").classList.remove("hidden");
   setPill("busy", "baixando");
   try {
-    const result = await chrome.runtime.sendMessage({ type: "DOWNLOAD_SINGLE", tabId: currentTab.id, quality, format: $("format").value });
+    const result = await chrome.runtime.sendMessage({ type: "DOWNLOAD_SINGLE", tabId: currentTab.id, quality, format });
     if (!result?.ok) showSingleError(result?.error || "download_start_failed");
   } catch (err) {
     showSingleError(err?.message || String(err));
   }
-});
+}
 
 // Playlist: carregar lista (via SW -> content-script -> youtubei.js)
 async function loadPlaylist(tab) {
@@ -124,7 +137,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       setPill(msg.error ? "error" : "idle", msg.error ? "erro" : "pronto");
       if (!msg.error) $("single-status").textContent = "Salvo em Downloads.";
     }
-    if (msg.done) $("btn-download").disabled = false;
+    singleControls(!msg.done, msg.status?.startsWith("gravando"));
   } else if (msg.type === "PROGRESS_PLAYLIST") {
     if (Number.isFinite(msg.overallPct)) $("overall-bar").style.width = msg.overallPct + "%";
     if (msg.current !== undefined) $("current-item").textContent = msg.current || "";
@@ -204,7 +217,7 @@ async function restoreStatus(tab) {
       $("single-progress").classList.remove("hidden");
       $("single-bar").style.width = `${Number(state.pct) || 0}%`;
       $("single-status").textContent = state.status || "";
-      $("btn-download").disabled = !state.done;
+      singleControls(!state.done, state.status?.startsWith("gravando"));
       setPill(state.error ? "error" : state.done ? "idle" : "busy", state.error ? "erro" : state.done ? "pronto" : "baixando");
     }
     if (pageType === "playlist" && result.playlist) {
@@ -225,7 +238,7 @@ async function restoreStatus(tab) {
 function showSingleError(message) {
   $("single-progress").classList.remove("hidden");
   $("single-status").textContent = `Erro: ${message}`;
-  $("btn-download").disabled = false;
+  singleControls(false);
   setPill("error", "erro");
 }
 

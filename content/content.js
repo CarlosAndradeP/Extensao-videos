@@ -59,6 +59,13 @@
     (async () => {
       try {
         switch (msg.type) {
+          case "RECORD_AUDIO":
+            sendResponse(await recordPlayback(msg.jobId));
+            break;
+          case "CANCEL_RECORDING":
+            cancelRecording?.();
+            sendResponse({ ok: true });
+            break;
           case "GET_INFO":
             sendResponse(await getInfo(videoIdFromUrl(location.href)));
             break;
@@ -81,6 +88,108 @@
     })();
     return true;
   });
+
+  let cancelRecording;
+
+  async function recordPlayback(jobId) {
+    const video = document.querySelector("video.html5-main-video");
+    const videoId = videoIdFromUrl(location.href);
+    const ad = () => document.querySelector("#movie_player.ad-showing");
+    if (cancelRecording) throw new Error("Já existe uma gravação");
+    if (!video?.captureStream || !videoId || !Number.isFinite(video.duration) || !video.duration || ad()) {
+      throw new Error("Inicie o vídeo e aguarde o fim dos anúncios antes de gravar");
+    }
+    if (video.mediaKeys) throw new Error("Conteúdo protegido");
+    const duration = video.duration;
+    const metadata = {
+      title: document.querySelector("ytd-watch-metadata h1")?.textContent.trim() || document.title.replace(/ - YouTube$/, ""),
+      author: document.querySelector("#owner #channel-name a")?.textContent.trim() || "",
+    };
+    const originalRate = video.playbackRate;
+    const events = new AbortController();
+    const listen = (type, handler) => video.addEventListener(type, handler, { signal: events.signal });
+    let stream, recorder, heartbeat;
+    let writes = Promise.resolve();
+    let error, index = 0, lastTime = 0, lastAdvance = Date.now();
+    function stop(reason) {
+      error ||= reason;
+      if (recorder && recorder.state !== "inactive") recorder.stop();
+    }
+    try {
+      video.pause();
+      video.playbackRate = 1;
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Não foi possível reiniciar o vídeo")), 15000);
+        listen("seeked", () => { clearTimeout(timer); resolve(); });
+        video.currentTime = 0;
+      });
+      stream = video.captureStream();
+      const track = stream.getAudioTracks()[0];
+      if (!track) throw new Error("Faixa de áudio indisponível");
+      recorder = new MediaRecorder(new MediaStream([track]), { mimeType: "audio/webm;codecs=opus", audioBitsPerSecond: 160000 });
+      const stopped = new Promise(resolve => { recorder.onstop = resolve; });
+      recorder.onerror = () => stop("Erro ao gravar o áudio");
+      recorder.ondataavailable = ({ data }) => {
+        if (!data.size || error) return;
+        writes = writes.then(async () => {
+          const bytes = new Uint8Array(await data.arrayBuffer());
+          let binary = "";
+          for (let i = 0; i < bytes.length; i += 16384) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + 16384));
+          }
+          const result = await chrome.runtime.sendMessage({
+            target: "offscreen", type: "RECORD_CHUNK", jobId, index: index++, data: btoa(binary),
+          });
+          if (!result?.ok) throw new Error(result?.error || "Falha ao guardar áudio");
+        }).catch(err => stop(err.message));
+      };
+      cancelRecording = () => stop("Gravação cancelada");
+      const check = () => {
+        if (video.error || !video.isConnected || document.querySelector(".ytp-error-content-wrap")?.innerText.trim()) {
+          stop("O player do YouTube interrompeu o vídeo. Verifique se ele toca até o fim nesta aba.");
+        } else if (videoIdFromUrl(location.href) !== videoId || ad() || video.playbackRate !== 1) {
+          stop("A reprodução mudou durante a gravação");
+        } else if (video.currentTime > lastTime) {
+          lastAdvance = Date.now();
+          lastTime = video.currentTime;
+        } else if (Date.now() - lastAdvance > 60000) {
+          stop("Reprodução parada por mais de um minuto. Verifique o vídeo e tente novamente.");
+        }
+      };
+      listen("timeupdate", check);
+      listen("seeking", () => stop("Não avance nem retroceda durante a gravação"));
+      listen("ended", () => { check(); stop(); });
+      listen("error", () => stop("Falha na reprodução"));
+      listen("emptied", () => {
+        if (lastTime < duration - 1) stop("O YouTube interrompeu a reprodução antes do fim");
+      });
+      for (const type of ["pause", "waiting"]) {
+        listen(type, () => { if (recorder.state === "recording") recorder.pause(); });
+      }
+      listen("playing", () => { if (recorder.state === "paused") recorder.resume(); });
+      const update = async () => {
+        check();
+        const pct = Math.min(100, Math.floor(100 * lastTime / duration));
+        const res = await chrome.runtime.sendMessage({ type: "RECORD_PROGRESS", jobId, pct }).catch(() => null);
+        if (!res?.ok) stop("Conexão com a extensão interrompida");
+      };
+      recorder.start(2000);
+      heartbeat = setInterval(update, 2000);
+      update();
+      await video.play();
+      await stopped;
+      await writes;
+      if (error) throw new Error(error);
+      if (!index || lastTime < duration - 1) throw new Error("Gravação incompleta");
+      return { ok: true, mimeType: "audio/webm", metadata, thumbnail: "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg" };
+    } finally {
+      clearInterval(heartbeat);
+      events.abort();
+      cancelRecording = null;
+      stream?.getTracks().forEach(track => track.stop());
+      if (videoIdFromUrl(location.href) === videoId) video.playbackRate = originalRate;
+    }
+  }
 
   async function getInfo(vid) {
     const yt = await getInnertube();
